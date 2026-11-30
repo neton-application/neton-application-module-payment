@@ -4,6 +4,7 @@ import kotlinx.coroutines.runBlocking
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -11,6 +12,18 @@ import kotlin.test.assertTrue
 
 @OptIn(ExperimentalEncodingApi::class)
 class BankCardCryptoTest {
+    @Test
+    fun authenticates_existing_nonce_ciphertext_tag_layout() {
+        val key = ByteArray(32)
+        val box = (
+            "000000000000000000000000" +
+                "cea7403d4d606b6e074ec5d3baf39d18" +
+                "d0d1c8a799996bf0265b98b5d48ab919"
+            ).chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        assertContentEquals(ByteArray(16), AesGcm.decrypt(key, box))
+        box[box.lastIndex] = (box.last().toInt() xor 1).toByte()
+        assertFailsWith<IllegalArgumentException> { AesGcm.decrypt(key, box) }
+    }
 
     private fun crypto(): BankCardCrypto {
         val masterKeyB64 = Base64.encode(ByteArray(32) { (it + 1).toByte() })

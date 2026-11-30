@@ -24,7 +24,7 @@ data class UserBankCard(
     val bankName: String,
     val bankCode: String? = null,
     val cardNoCiphertext: String,
-    /** 预留：cryptography-kotlin 的 GCM box 已内嵌 iv，本版恒空；未来若拆分 nonce 用得上。 */
+    /** 预留：GCM box 已内嵌 IV，本版恒空；未来若拆分 nonce 用得上。 */
     val cardNoNonce: String? = null,
     val encryptedDataKey: String,
     val cardNoMasked: String,

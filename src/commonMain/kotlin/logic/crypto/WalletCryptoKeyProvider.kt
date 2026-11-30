@@ -1,7 +1,8 @@
 package logic.crypto
 
-import dev.whyoleg.cryptography.CryptographyProvider
-import dev.whyoleg.cryptography.algorithms.AES
+import neton.openssl.AeadAlgorithm
+import neton.openssl.AeadKey
+import neton.security.random.SecureRandom
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 
@@ -51,27 +52,44 @@ class EnvWalletCryptoKeyProvider(
 }
 
 /**
- * AES-256-GCM 原语（cryptography-kotlin，Native via CommonCrypto/OpenSSL，不手写 crypto）。
+ * AES-256-GCM backed by the same OpenSSL runtime as Neton TLS.
  * 输出 box = iv ‖ ciphertext ‖ tag（nonce 由库随机生成并内嵌，故无需单独管理 nonce）。
  */
 internal object AesGcm {
-    private val gcm = CryptographyProvider.Default.get(AES.GCM)
+    private const val NONCE_BYTES = 12
+    private const val TAG_BYTES = 16
+    private val emptyAad = ByteArray(0)
 
     /** 随机生成一个 256-bit data key（RAW 字节）。 */
-    fun generateDataKey(): ByteArray =
-        gcm.keyGenerator(AES.Key.Size.B256)
-            .generateKeyBlocking()
-            .encodeToByteArrayBlocking(AES.Key.Format.RAW)
+    fun generateDataKey(): ByteArray = SecureRandom.bytes(AeadAlgorithm.AES_256_GCM.keySize)
 
-    fun encrypt(key: ByteArray, plaintext: ByteArray): ByteArray =
-        gcm.keyDecoder()
-            .decodeFromByteArrayBlocking(AES.Key.Format.RAW, key)
-            .cipher()
-            .encryptBlocking(plaintext)
+    fun encrypt(key: ByteArray, plaintext: ByteArray): ByteArray {
+        require(plaintext.size <= Int.MAX_VALUE - NONCE_BYTES - TAG_BYTES)
+        val nonce = SecureRandom.bytes(NONCE_BYTES)
+        val box = nonce.copyOf(NONCE_BYTES + plaintext.size + TAG_BYTES)
+        plaintext.copyInto(box, NONCE_BYTES)
+        return try {
+            AeadKey(AeadAlgorithm.AES_256_GCM, key).use {
+                it.seal(box, NONCE_BYTES, plaintext.size, nonce, emptyAad)
+            }
+            box
+        } catch (failure: Throwable) {
+            box.fill(0)
+            throw failure
+        }
+    }
 
-    fun decrypt(key: ByteArray, box: ByteArray): ByteArray =
-        gcm.keyDecoder()
-            .decodeFromByteArrayBlocking(AES.Key.Format.RAW, key)
-            .cipher()
-            .decryptBlocking(box)
+    fun decrypt(key: ByteArray, box: ByteArray): ByteArray {
+        require(box.size >= NONCE_BYTES + TAG_BYTES) { "Invalid AES-GCM box" }
+        val copy = box.copyOfRange(NONCE_BYTES, box.size)
+        val nonce = box.copyOf(NONCE_BYTES)
+        return try {
+            AeadKey(AeadAlgorithm.AES_256_GCM, key).use {
+                require(it.open(copy, 0, copy.size, nonce, emptyAad)) { "Invalid AES-GCM authentication tag" }
+            }
+            copy.copyOf(copy.size - TAG_BYTES)
+        } finally {
+            copy.fill(0)
+        }
+    }
 }

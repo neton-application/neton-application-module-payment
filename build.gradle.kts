@@ -52,8 +52,7 @@ kotlin {
                 implementation(libs.kotlinx.serialization.json)
                 implementation(libs.kotlinx.coroutines.core)
                 // 银行卡卡号信封加密（AES-256-GCM）
-                implementation(libs.cryptography.core)
-                implementation(libs.cryptography.provider.optimal)
+                implementation("com.netonstream:openssl:4.1.0-1")
             }
         }
 
@@ -76,9 +75,14 @@ ksp {
     arg("neton.moduleId", "payment")
 }
 
-// KSP 只在一个「生成主机」目标上跑，产物给所有目标共用（生成的是平台无关代码）：
-// Mac 上用 macosArm64，其他主机用 linuxX64 —— Linux 上编不了 Apple 目标，CI / Docker 的 Linux 构建因此不能依赖它。
-val kspHost = if (org.gradle.internal.os.OperatingSystem.current().isMacOsX) "macosArm64" else "linuxX64"
+// KSP emits shared Kotlin source, but its native dependencies must match the host.
+val kspHost = org.gradle.internal.os.OperatingSystem.current().let {
+    when {
+        it.isMacOsX -> "macosArm64"
+        it.isWindows -> "mingwX64"
+        else -> "linuxX64"
+    }
+}
 val kspHostTask = "kspKotlin" + kspHost.replaceFirstChar { it.uppercase() }
 
 // Ensure Kotlin compilation sees KSP-generated commonMain sources.
