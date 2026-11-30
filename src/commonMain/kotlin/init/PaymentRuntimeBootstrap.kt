@@ -2,6 +2,7 @@ package init
 
 import neton.core.component.NetonContext
 import neton.core.config.getEnv
+import neton.core.config.ConfigLoader
 import neton.logging.LoggerFactory
 import neton.security.crypto.HmacSha256
 import logic.PayOrderLogic
@@ -39,7 +40,9 @@ object PaymentRuntimeBootstrap {
         // （在线充值不自动到账，且没有任何信号），正是之前发生过的事。
         ctx.bind(
             PayOrderLogic::class,
-            PayOrderLogic(log = orderLog, platforms = registry, events = ctx.get(DomainEventBus::class)),
+            PayOrderLogic(log = orderLog, platforms = registry, events = ctx.get(DomainEventBus::class),
+                allowMock = ConfigLoader.resolveEnvironment(ctx.args) in setOf("dev", "test") &&
+                    getEnv("NETON_PAYMENT_ALLOW_MOCK") == "true"),
         )
 
         // 银行卡卡号信封加密（P4-B1）：env 主密钥 → BankCardCrypto → 注入 UserBankCardLogic。

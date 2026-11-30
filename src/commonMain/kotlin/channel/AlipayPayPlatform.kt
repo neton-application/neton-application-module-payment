@@ -49,8 +49,7 @@ class AlipayPayPlatform(
             put("out_trade_no", order.merchantOrderId)
             put("subject", order.subject)
             put("total_amount", yuan(order.price))
-            // WAP 场景固定用 QUICK_WAP_PAY，其余销售产品码支付宝不接受
-            put("product_code", "QUICK_WAP_PAY")
+            put("product_code", "QUICK_WAP_WAY")
             order.body?.takeIf { it.isNotBlank() }?.let { put("body", it) }
             returnUrlOf(channel).takeIf { it.isNotBlank() }?.let { put("quit_url", it) }
             // 让支付宝在本地订单过期时也拒绝付款：否则我们这边关了单，用户在收银台照样能付
@@ -94,15 +93,19 @@ class AlipayPayPlatform(
 
         // 同一套支付宝公钥下，别的应用的回调签名同样有效：不是本渠道 app_id 的一律不认
         if (params["app_id"] != cfg.appId) return null
+        if (cfg.sellerId != null && params["seller_id"] != cfg.sellerId) return null
+        if (params["currency"]?.let { it != "CNY" } == true) return null
 
         val merchantOrderId = params["out_trade_no"]?.takeIf { it.isNotBlank() } ?: return null
         // 支付宝没有"退款成功"这个交易状态：有退款金额就说明发生过退款
         val refunded = (params["refund_fee"]?.toDoubleOrNull() ?: 0.0) > 0.0
         val state = if (refunded) PlatformOrderState.REFUNDED else stateOf(params["trade_status"])
+        val tradeNo = params["trade_no"]?.takeIf { it.isNotBlank() }
+        if (tradeNo == null && state == PlatformOrderState.SUCCESS) return null
 
         return PlatformNotifyResult(
             merchantOrderId = merchantOrderId,
-            platformOrderNo = params["trade_no"].orEmpty().ifEmpty { merchantOrderId },
+            platformOrderNo = tradeNo ?: merchantOrderId,
             state = state,
             paidAt = if (state == PlatformOrderState.SUCCESS) {
                 parseAlipayTime(params["gmt_payment"]) ?: Clock.System.now().toEpochMilliseconds()
@@ -115,11 +118,13 @@ class AlipayPayPlatform(
         val cfg = runCatching { config(channel) }.getOrNull() ?: return null
         val biz = buildJsonObject { put("out_trade_no", merchantOrderId) }.toString()
         val response = post(cfg, METHOD_QUERY, biz, "alipay_trade_query_response") ?: return null
+        if (response["out_trade_no"]?.jsonPrimitive?.contentOrNull != merchantOrderId) return null
 
         val state = stateOf(response["trade_status"]?.jsonPrimitive?.contentOrNull)
         return PlatformNotifyResult(
             merchantOrderId = merchantOrderId,
-            platformOrderNo = response["trade_no"]?.jsonPrimitive?.contentOrNull ?: merchantOrderId,
+            platformOrderNo = response["trade_no"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                ?: return null,
             state = state,
             paidAt = if (state == PlatformOrderState.SUCCESS) {
                 parseAlipayTime(response["send_pay_date"]?.jsonPrimitive?.contentOrNull)
@@ -146,6 +151,9 @@ class AlipayPayPlatform(
         }.toString()
 
         val response = post(cfg, METHOD_REFUND, biz, "alipay_trade_refund_response") ?: return null
+        if (response["out_trade_no"]?.jsonPrimitive?.contentOrNull != command.merchantOrderId) return null
+        if (command.refundAmount == command.originalAmount &&
+            centsOf(response["refund_fee"]?.jsonPrimitive?.contentOrNull) != command.refundAmount) return null
         return RefundResult(
             merchantRefundId = command.merchantRefundId,
             platformRefundId = response["trade_no"]?.jsonPrimitive?.contentOrNull.orEmpty(),
@@ -182,14 +190,22 @@ class AlipayPayPlatform(
         val signed = params + ("sign" to sign(params, cfg.privateKey))
         val form = formEncode(signed)
 
-        val root = postJson(
+        val node = postJson(
             http,
             cfg.serverUrl,
             HttpClientBody.Text(form, "application/x-www-form-urlencoded;charset=utf-8"),
+            decode = { decodeSignedResponse(it, responseField, cfg.alipayPublicKey) },
         ) ?: return null
-        val node = root[responseField] as? JsonObject ?: return null
         // 10000 是支付宝的"接口调用成功"，其余都带 sub_msg 说明原因
         return if (node["code"]?.jsonPrimitive?.contentOrNull != CODE_SUCCESS) null else node
+    }
+
+    private fun decodeSignedResponse(source: String, field: String, publicKey: String): JsonObject? {
+        val root = json.parseToJsonElement(source) as? JsonObject ?: return null
+        val payload = signedAlipayPayload(source, field) ?: return null
+        val signature = root["sign"]?.jsonPrimitive?.contentOrNull ?: return null
+        if (!RsaSha256.verifyBase64(publicKey, payload.encodeToByteArray(), signature)) return null
+        return root[field] as? JsonObject
     }
 
     /**
@@ -278,6 +294,7 @@ class AlipayPayPlatform(
             appId = obj.require("appId", channel),
             privateKey = obj.require("privateKey", channel),
             alipayPublicKey = obj.require("alipayPublicKey", channel),
+            sellerId = obj.str("sellerId"),
         )
     }
 
@@ -288,6 +305,7 @@ class AlipayPayPlatform(
         val privateKey: String,
         /** 支付宝公钥，用于验回调的签名。 */
         val alipayPublicKey: String,
+        val sellerId: String?,
     )
 
     companion object {

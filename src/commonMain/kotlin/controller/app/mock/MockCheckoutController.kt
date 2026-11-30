@@ -10,7 +10,6 @@ import neton.core.http.HttpResponse
 import neton.core.http.NotFoundException
 import logic.PaymentErrorCodes
 import setting.PaymentSettingKeys
-import setting.currentValue
 
 /**
  * 模拟收银台：用来在没有真实渠道的情况下跑通「下单 → 支付 → 回调 → 业务解锁」。
@@ -67,7 +66,7 @@ class MockCheckoutController(private val payOrderLogic: PayOrderLogic) {
     }
 
     private suspend fun requireEnabled() {
-        if (!PaymentSettingKeys.MOCK_PAY_ENABLED.currentValue()) throw NotFoundException(PaymentErrorCodes.MOCK_PAY_DISABLED)
+        if (!payOrderLogic.mockEnabled()) throw NotFoundException(PaymentErrorCodes.MOCK_PAY_DISABLED)
     }
 
     private fun checkoutPage(merchantOrderId: String, channelCode: String): String = """

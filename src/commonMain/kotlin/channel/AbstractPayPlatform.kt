@@ -88,12 +88,13 @@ abstract class AbstractPayPlatform : PayPlatform {
         body: HttpClientBody,
         headers: Map<String, String> = emptyMap(),
         method: HttpClientMethod = HttpClientMethod.Post,
+        decode: (String) -> JsonObject? = { json.parseToJsonElement(it).jsonObject },
     ): JsonObject? = try {
         val resp = http.request(
             HttpClientRequest(method = method, url = url, headers = HttpHeaders.from(headers), body = body)
         )
         if (resp.statusCode !in 200..299) null
-        else json.parseToJsonElement(resp.body).jsonObject
+        else decode(resp.body)
     } catch (e: kotlin.coroutines.cancellation.CancellationException) {
         throw e
     } catch (e: HttpClientException) {

@@ -2,6 +2,8 @@ package controller.app.notify
 
 import channel.PAY_NOTIFY_ROUTE
 import channel.PlatformNotifyRequest
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.Json
 import logic.PayOrderLogic
 import neton.core.annotations.AllowAnonymous
 import neton.core.annotations.Body
@@ -9,9 +11,12 @@ import neton.core.annotations.Controller
 import neton.core.annotations.PathVariable
 import neton.core.annotations.Post
 import neton.core.http.NotFoundException
+import neton.core.http.HttpResponse
+import neton.core.http.HttpRequest
+import neton.core.http.BadRequestException
+import neton.core.http.UnsupportedMediaTypeException
 import logic.PaymentErrorCodes
 import setting.PaymentSettingKeys
-import setting.currentValue
 
 /**
  * 支付渠道异步回调入口。第三方支付服务器回调（无用户会话）→ 匿名；
@@ -35,12 +40,12 @@ class PayChannelNotifyController(private val payOrderLogic: PayOrderLogic) {
      */
     @Post("/{channelCode}")
     suspend fun notify(
+        request: HttpRequest,
+        response: HttpResponse,
         @PathVariable channelCode: String,
-        @Body params: Map<String, String>
-    ): String {
-        val request = PlatformNotifyRequest(params = params)
-        val ok = payOrderLogic.handleChannelNotify(channelCode, request)
-        return payOrderLogic.ackBody(channelCode, ok)
+    ) {
+        val ok = payOrderLogic.handleChannelNotify(channelCode, PlatformNotifyRequest(params = request.notifyParams()))
+        response.text(payOrderLogic.ackBody(channelCode, ok), "text/plain; charset=utf-8")
     }
 
     /**
@@ -55,7 +60,7 @@ class PayChannelNotifyController(private val payOrderLogic: PayOrderLogic) {
         @PathVariable channelCode: String,
         @Body params: Map<String, String>
     ): Boolean {
-        if (!PaymentSettingKeys.MOCK_PAY_ENABLED.currentValue()) throw NotFoundException(PaymentErrorCodes.MOCK_PAY_DISABLED)
+        if (!payOrderLogic.mockEnabled()) throw NotFoundException(PaymentErrorCodes.MOCK_PAY_DISABLED)
         return payOrderLogic.handleChannelNotify(
             channelCode,
             PlatformNotifyRequest(params = params + ("status" to "success")),
@@ -69,11 +74,28 @@ class PayChannelNotifyController(private val payOrderLogic: PayOrderLogic) {
      */
     @Post("/{channelCode}/refund")
     suspend fun refundNotify(
+        request: HttpRequest,
+        response: HttpResponse,
         @PathVariable channelCode: String,
-        @Body params: Map<String, String>
-    ): String {
-        val ok = payOrderLogic.handleRefundNotify(channelCode, PlatformNotifyRequest(params = params))
-        return payOrderLogic.ackBody(channelCode, ok)
+    ) {
+        val ok = payOrderLogic.handleRefundNotify(channelCode, PlatformNotifyRequest(params = request.notifyParams()))
+        response.text(payOrderLogic.ackBody(channelCode, ok), "text/plain; charset=utf-8")
     }
 
 }
+
+private suspend fun HttpRequest.notifyParams(): Map<String, String> =
+    when (contentType?.substringBefore(';')?.trim()?.lowercase()) {
+        "application/x-www-form-urlencoded" -> {
+            val fields = form()
+            fields.names().associateWith { name ->
+                fields.getAll(name).singleOrNull() ?: throw BadRequestException("PAY_NOTIFY_BODY_INVALID")
+            }
+        }
+        "application/json" -> try {
+            Json.decodeFromString<Map<String, String>>(text())
+        } catch (_: SerializationException) {
+            throw BadRequestException("PAY_NOTIFY_BODY_INVALID")
+        }
+        else -> throw UnsupportedMediaTypeException()
+    }

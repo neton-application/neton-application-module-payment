@@ -47,7 +47,8 @@ class PayOrderLogic(
      * 空总线本身已经是无副作用的空操作，不需要再用 null 表达一次。
      */
     private val events: DomainEventBus,
-    private val db: DbContext = dbContext()
+    private val db: DbContext = dbContext(),
+    private val allowMock: Boolean = false,
 ) {
 
     companion object {
@@ -80,16 +81,14 @@ class PayOrderLogic(
      * 解析渠道 client，并施加**模拟支付与真实渠道互斥**。
      *
      * 模拟支付开着时，真实渠道一律不可用；关着时，模拟渠道一律不可用。
-     * 这条互斥是防止「生产环境误开模拟支付」的主要手段：一旦误开，收款会**立刻全断**，
-     * 几分钟内就会被发现，而不是安静地让人白拿商品 —— 后者可能几周都没人察觉。
-     * 单纯一个开关做不到这点，因为开着它并不影响真实支付照常工作。
+     * 模拟开关只在部署明确允许的开发或测试环境生效。
      */
     private suspend fun resolveRoute(channelCode: String?): Route? {
         val code = channelCode ?: return null
         val channel = PayChannelTable.oneWhere { PayChannel::code eq code } ?: return null
         if (channel.status != 1) return null
         val platform = platforms.platform(channel.platformCode) ?: return null
-        val mockEnabled = PaymentSettingKeys.MOCK_PAY_ENABLED.currentValue()
+        val mockEnabled = mockEnabled()
         // 用平台自报的 sandbox 属性，而不是判断具体实现类 ——
         // 否则每接一家支付公司都要回来改这里。
         return if (mockEnabled == platform.sandbox) Route(platform, channel) else null
@@ -100,10 +99,12 @@ class PayOrderLogic(
      * 收银台只列这些 —— 否则关掉模拟支付后沙箱通道仍出现在列表里，用户选了只会下单失败。
      */
     suspend fun payableChannels(): List<PayChannel> {
-        val mockEnabled = PaymentSettingKeys.MOCK_PAY_ENABLED.currentValue()
+        val mockEnabled = mockEnabled()
         return PayChannelTable.query { where { PayChannel::status eq 1 } }.list()
             .filter { platforms.platform(it.platformCode)?.sandbox == mockEnabled }
     }
+
+    suspend fun mockEnabled(): Boolean = allowMock && PaymentSettingKeys.MOCK_PAY_ENABLED.currentValue()
 
     /** 一次支付要用的两样东西：平台知道"怎么调"，通道提供"用哪套凭据、走哪条线"。 */
     private data class Route(val platform: PayPlatform, val channel: PayChannel)
@@ -145,10 +146,12 @@ class PayOrderLogic(
         if (result.state != PlatformOrderState.SUCCESS) return false
         val order = PayOrderTable.oneWhere { PayOrder::merchantOrderId eq result.merchantOrderId }
             ?: throw NotFoundException(PaymentErrorCodes.PAY_ORDER_NOT_FOUND)
-        if (order.status == STATUS_SUCCESS) return true // 幂等
+        if (order.channelCode != channelCode) return false
         if (!amountMatches(order, result, route.platform.sandbox, "notify")) return false
-        updateSuccess(order.id, result.platformOrderNo, result.paidAt ?: return false)
-        return true
+        return when (updateSuccess(order.id, result.platformOrderNo, result.paidAt ?: return false)) {
+            PaidTransition.APPLIED, PaidTransition.DUPLICATE -> true
+            PaidTransition.REJECTED -> false
+        }
     }
 
     /**
@@ -217,10 +220,22 @@ class PayOrderLogic(
      * 标记支付成功并在**同一事务内**发布 [PayOrderPaidEvent]。
      * 关键监听者抛异常 → 整个事务回滚，不出现「付了钱没解锁」。
      */
-    suspend fun updateSuccess(id: Long, channelOrderNo: String, successTime: Long) {
+    private enum class PaidTransition { APPLIED, DUPLICATE, REJECTED }
+
+    private suspend fun lockOrder(id: Long): PayOrder? {
+        check(db.inTransaction())
+        if (db.fetchAll("SELECT id FROM pay_orders WHERE id=:id FOR UPDATE", mapOf("id" to id)).isEmpty()) return null
+        return PayOrderTable.get(id)
+    }
+
+    private suspend fun updateSuccess(id: Long, channelOrderNo: String, successTime: Long): PaidTransition =
         db.transaction {
-            val order = PayOrderTable.get(id) ?: return@transaction
-            if (order.status == STATUS_SUCCESS) return@transaction // 幂等
+            val order = lockOrder(id) ?: return@transaction PaidTransition.REJECTED
+            if (order.status in setOf(STATUS_SUCCESS, STATUS_REFUND)) {
+                return@transaction if (order.channelOrderNo == channelOrderNo) PaidTransition.DUPLICATE
+                else PaidTransition.REJECTED
+            }
+            if (order.status != STATUS_WAITING || channelOrderNo.isBlank()) return@transaction PaidTransition.REJECTED
             val paid = order.copy(
                 status = STATUS_SUCCESS,
                 channelOrderNo = channelOrderNo,
@@ -230,8 +245,8 @@ class PayOrderLogic(
             PayOrderTable.update(paid)
             events.publish(PayOrderPaidEvent(paid))
             log.info("pay.order.success", mapOf("id" to id, "channelOrderNo" to channelOrderNo))
+            PaidTransition.APPLIED
         }
-    }
 
     /**
      * 标记已退款并发布 [PayOrderRefundedEvent]，业务方据此回收已发放的权益。
@@ -239,15 +254,16 @@ class PayOrderLogic(
      * 与 [updateSuccess] 一样放进事务：退款和权益回收必须同生共死，
      * 否则会出现「退了钱但 VIP 还在」。原实现既没有事务也不通知任何人。
      */
-    suspend fun updateRefund(id: Long, refundAmount: Long) {
-        db.transaction {
-            val order = PayOrderTable.get(id) ?: return@transaction
-            if (order.status == STATUS_REFUND) return@transaction // 幂等
-            val refunded = order.copy(status = STATUS_REFUND)
-            PayOrderTable.update(refunded)
-            events.publish(PayOrderRefundedEvent(refunded, refundAmount))
-            log.info("pay.order.refund", mapOf("id" to id))
-        }
+    private suspend fun updateRefund(id: Long) {
+        val order = lockOrder(id) ?: return
+        if (order.status != STATUS_SUCCESS) return
+        val refundAmount = PayRefundTable.query { where { PayRefund::orderId eq id } }.list()
+            .filter { it.status == REFUND_STATUS_SUCCESS }.sumOf { it.refundPrice }
+        if (refundAmount != order.price) return
+        val refunded = order.copy(status = STATUS_REFUND)
+        PayOrderTable.update(refunded)
+        events.publish(PayOrderRefundedEvent(refunded, refundAmount))
+        log.info("pay.order.refund", mapOf("id" to id))
     }
 
     /**
@@ -275,7 +291,7 @@ class PayOrderLogic(
         var closed = 0
         for (order in expired) {
             db.transaction {
-                val fresh = PayOrderTable.get(order.id) ?: return@transaction
+                val fresh = lockOrder(order.id) ?: return@transaction
                 if (fresh.status != STATUS_WAITING) return@transaction // 期间被支付/退款了
                 val done = fresh.copy(status = STATUS_CLOSED)
                 PayOrderTable.update(done)
@@ -329,8 +345,7 @@ class PayOrderLogic(
             if (state.state == PlatformOrderState.SUCCESS && state.paidAt != null &&
                 amountMatches(order, state, route.platform.sandbox, "reconcile")
             ) {
-                updateSuccess(order.id, state.platformOrderNo, state.paidAt)
-                recovered++
+                if (updateSuccess(order.id, state.platformOrderNo, state.paidAt) == PaidTransition.APPLIED) recovered++
             }
         }
         return recovered
@@ -364,7 +379,8 @@ class PayOrderLogic(
         } ?: return SyncResult(id, "UNSUPPORTED", order.status)
         if (state.state != PlatformOrderState.SUCCESS || state.paidAt == null) return SyncResult(id, "WAITING", order.status)
         if (!amountMatches(order, state, route.platform.sandbox, "sync")) return SyncResult(id, "AMOUNT_MISMATCH", order.status)
-        updateSuccess(order.id, state.platformOrderNo, state.paidAt)
+        if (updateSuccess(order.id, state.platformOrderNo, state.paidAt) != PaidTransition.APPLIED)
+            return SyncResult(id, "ALREADY_FINAL", PayOrderTable.get(id)?.status ?: -1)
         log.info("pay.order.sync.paid", mapOf("id" to order.id))
         return SyncResult(id, "PAID", PayOrderTable.get(id)?.status ?: STATUS_SUCCESS)
     }
@@ -386,12 +402,16 @@ class PayOrderLogic(
         merchantRefundId: String,
         refundAmount: Long,
         reason: String? = null,
-    ): PayRefund? {
-        val existing = PayRefundTable.oneWhere { PayRefund::merchantRefundId eq merchantRefundId }
-        if (existing != null) return existing // 幂等：同一退款单号只处理一次
-
-        val order = PayOrderTable.oneWhere { PayOrder::merchantOrderId eq merchantOrderId }
+    ): PayRefund? = db.transaction {
+        val found = PayOrderTable.oneWhere { PayOrder::merchantOrderId eq merchantOrderId }
             ?: throw NotFoundException(PaymentErrorCodes.PAY_ORDER_NOT_FOUND)
+        val order = lockOrder(found.id) ?: throw NotFoundException(PaymentErrorCodes.PAY_ORDER_NOT_FOUND)
+        val existing = PayRefundTable.oneWhere { PayRefund::merchantRefundId eq merchantRefundId }
+        if (existing != null) {
+            if (existing.orderId != order.id || existing.refundPrice != refundAmount)
+                throw BadRequestException(PaymentErrorCodes.AMOUNT_INVALID)
+            return@transaction existing
+        }
         if (order.status != STATUS_SUCCESS) {
             throw BadRequestException(PaymentErrorCodes.PAY_ORDER_NOT_PAID)
         }
@@ -407,7 +427,7 @@ class PayOrderLogic(
         val alreadyRefunded = PayRefundTable.query { where { PayRefund::orderId eq order.id } }.list()
             .filter { it.status == REFUND_STATUS_PROCESSING || it.status == REFUND_STATUS_SUCCESS }
             .sumOf { it.refundPrice }
-        if (alreadyRefunded + refundAmount > order.price) {
+        if (refundAmount > order.price - alreadyRefunded) {
             throw BadRequestException(
                 PaymentErrorCodes.AMOUNT_INVALID,
                 listOf(ValidationError("refundAmount", PaymentErrorCodes.AMOUNT_INVALID, PaymentErrorCodes.AMOUNT_INVALID)),
@@ -428,7 +448,7 @@ class PayOrderLogic(
                 ),
                 route.channel,
             )
-        } ?: return null // 平台不支持退款
+        } ?: return@transaction null
 
         val record = PayRefundTable.insert(
             PayRefund(
@@ -444,8 +464,8 @@ class PayOrderLogic(
             )
         )
         // 同步退款的平台此刻已确认，直接推进订单并通知业务方回收权益
-        if (result.success) updateRefund(order.id, refundAmount)
-        return record
+        if (result.success) updateRefund(order.id)
+        record
     }
 
     /** 退款回调：异步退款的平台据此确认结果并推进订单。 */
@@ -454,14 +474,18 @@ class PayOrderLogic(
         val result = route.platform.parseRefundNotify(request, route.channel) ?: return false
         if (!result.success) return false
 
-        val record = PayRefundTable.oneWhere {
-            PayRefund::merchantRefundId eq result.merchantRefundId
-        } ?: return false
-        if (record.status == REFUND_STATUS_SUCCESS) return true // 幂等
-
-        PayRefundTable.update(record.copy(status = REFUND_STATUS_SUCCESS))
-        updateRefund(record.orderId, record.refundPrice)
-        return true
+        return db.transaction {
+            val found = PayRefundTable.oneWhere { PayRefund::merchantRefundId eq result.merchantRefundId }
+                ?: return@transaction false
+            val order = lockOrder(found.orderId) ?: return@transaction false
+            if (order.channelCode != channelCode || found.channelCode != channelCode) return@transaction false
+            val record = PayRefundTable.get(found.id) ?: return@transaction false
+            if (record.status != REFUND_STATUS_SUCCESS) {
+                PayRefundTable.update(record.copy(status = REFUND_STATUS_SUCCESS))
+                updateRefund(order.id)
+            }
+            true
+        }
     }
 
 }
